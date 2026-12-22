@@ -1,0 +1,3 @@
+# Messages de l'API destinés à l'app, dans la langue du compte (Account::locale).
+scan:
+  rateLimited: "Tu as fait {limit} scans dans l’heure : réessaie dans {minutes, plural, one {# minute} other {# minutes}}, ou remplis la fiche à la main."

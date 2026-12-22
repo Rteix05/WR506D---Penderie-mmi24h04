@@ -525,6 +525,7 @@ journal:
     statusSuccess: "Success"
     statusPartial: "Partial"
     statusFailed: "Failed"
+    statusPending: "Queued"
     kindPhoto: "Photo"
     kindLabel: "Label"
     kpiTotal: "Scans analysed"
@@ -630,7 +631,8 @@ ai:
     suspend: "author’s account suspended for 30 days."
   panel:
     heading: "AI pre-review"
-    none: "Not reviewed yet. The pipeline runs regularly; you can also start the review now (up to 25 seconds)."
+    none: "Not reviewed yet. The pipeline runs regularly; you can also start the review now: it runs in the background."
+    queued: "Review in progress: this page updates by itself as soon as the result arrives (up to 90 seconds)."
     failed: "The review failed:"
     confidenceAria: "AI confidence: {value}%"
     confidence: "{value}% · threshold {threshold}%"

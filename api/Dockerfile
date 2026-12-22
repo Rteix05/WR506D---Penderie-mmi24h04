@@ -14,6 +14,7 @@ WORKDIR /app
 #  - pdo_pgsql : Doctrine → PostgreSQL
 #  - intl      : validation et formatage localisés (Symfony, API Platform)
 #  - opcache, apcu : performances (cache d'opcodes et cache applicatif)
+#  - redis     : file Messenger, cache applicatif et limiteur de débit (optionnel, REDIS_URL)
 #  - zip       : utilisé par Composer pour décompresser les paquets
 #  - @composer : installe le binaire Composer dans l'image
 RUN install-php-extensions \
@@ -22,6 +23,7 @@ RUN install-php-extensions \
         intl \
         opcache \
         pdo_pgsql \
+        redis \
         zip
 
 # Composer tourne en root dans le conteneur : on assume, c'est un conteneur de dev.

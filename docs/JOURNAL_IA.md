@@ -657,3 +657,118 @@ Règles suivies avec l'outil de développement :
 - **Erreurs de l'IA** :
   - une route `/api/profiles/search` entrait en collision avec `/api/profiles/{id}` d'API Platform (renommée `/api/people/search`) ;
   - les antislashs ont encore sauté dans les commandes passées par le shell ; repérés par PHPStan et PHPUnit, puis corrigés.
+
+### 22/12 — Redis : worker Messenger pour les appels IA, limite de scans, cache (PR feature/redis)
+
+- **Prompts** (mot pour mot) :
+  - le cahier des charges ci-dessous, collé tel quel ;
+  - « reprends ou ca c'est arreté » (la session s'était interrompue au milieu du travail).
+
+  <details><summary>Cahier des charges collé</summary>
+
+  ```text
+  ## Contexte (vérifié dans le code)
+  - API Symfony 8 / API Platform sur `dunglas/frankenphp:1-php8.4`, PostgreSQL, `api/compose.yaml`.
+  - **Symfony Messenger n'est pas installé.** Aucun rate limiter n'est configuré, et le cache utilise le
+    système de fichiers par défaut.
+  - Le scan est **synchrone** : `src/Controller/Inventory/ScanController.php` → `ScanAnalyzer` →
+    `OpenRouterVision::ask()` (chaîne de modèles gratuits, 20 s par modèle, avec la limite PHP de 30 s
+    par requête).
+  - La pré-analyse IA est lancée de façon **synchrone** depuis le back-office (`AiReviewController`,
+    `DisputeController` → `AiModerator`). Le journal IA du 17/11 note un échec : modèles trop lents pour
+    les 24 s d'une requête web. `AiReviewCommand` (planifiée, 90 s par dossier) le contourne déjà en tâche
+    de fond.
+
+  ## Objectif
+  Faire tourner les appels IA (scan, pré-analyse) dans un worker Messenger alimenté par Redis, limiter le
+  débit des scans, et mettre le cache applicatif dans Redis.
+
+  ## Règles
+  1. Branche `feature/redis` depuis `develop` à jour. La branche courante est `feature/activite-comptes` :
+     ne rien embarquer. **API uniquement** : l'app Expo fera l'objet d'une autre PR (règle du projet :
+     jamais l'API et l'app dans la même branche).
+  2. **Compatibilité** : l'app actuelle doit continuer à marcher sans modification. Le scan synchrone
+     reste le comportement par défaut ; le mode asynchrone s'active par paramètre.
+  3. **Redis optionnel en dev et en test** : sans `REDIS_URL`, Messenger passe en `sync://`, le cache en
+     système de fichiers, le limiteur en mémoire. `when@test` : transport `in-memory`, cache `array`.
+  4. Aucun secret dans le dépôt. Aucune mention de Claude dans les commits ni la PR.
+  5. Ajouter une entrée au **journal IA** (`docs/JOURNAL_IA.md`, au format des entrées existantes) :
+     prompt mot pour mot, ce qui a été produit, vérifié, corrigé.
+
+  ## Livrables
+  ### Infrastructure
+  - `compose.yaml` : service `redis` (`redis:7-alpine`, healthcheck `redis-cli ping`, volume) et service
+    `worker` (même image que `php`, commande
+    `php bin/console messenger:consume async --time-limit=3600 --memory-limit=256M`, redémarrage auto).
+  - `Dockerfile` : extension `redis` via `install-php-extensions`.
+  - Composer : `symfony/messenger`, `symfony/redis-messenger`, `symfony/rate-limiter`.
+  - `.env` : `REDIS_URL=redis://redis:6379` et `MESSENGER_TRANSPORT_DSN=%env(REDIS_URL)%/messages` ;
+    transport `failed` en Doctrine.
+
+  ### Scan asynchrone
+  - Message `AnalyzeScan(scanId)` et son handler, qui réutilise `ScanAnalyzer` tel quel (pas de logique
+    dupliquée).
+  - Avec `?async=1` : réponse **202** + identifiant du scan, statut `pending`. Ajouter
+    `GET /api/scans/{id}` → `pending | done | failed` + résultat.
+  - Dans le worker, le budget peut monter à 90 s (comme la commande de pré-analyse).
+  - La trace de chaque scan (table `scan`, modèle, échecs, temps) reste identique.
+
+  ### Pré-analyse IA asynchrone
+  - Le bouton du back-office envoie un message `ReviewCase(type, id)` au lieu d'appeler `AiModerator`
+    directement. L'écran affiche « analyse en cours » et le résultat à son arrivée (rafraîchissement
+    simple, sans WebSocket).
+  - `AiReviewCommand` envoie les mêmes messages au lieu de traiter les dossiers elle-même.
+  - Le seuil de 95 %, la journalisation (`AiReview`, `ModerationAction`) et l'annulation par un admin ne
+    changent pas.
+
+  ### Limite de débit et cache
+  - RateLimiter `scan` stocké dans Redis : 20 scans par heure et par utilisateur (fenêtre glissante).
+    Réponse **429** avec `Retry-After`, et message traduit fr / en / ja.
+  - `framework.cache.app` sur Redis (si `REDIS_URL` est présent). Mettre en cache les indicateurs coûteux
+    du back-office, avec une durée courte.
+
+  ## Tests (PHPUnit)
+  - Scan avec `async=1` → 202, un message `AnalyzeScan` dans le transport `in-memory` ; son handler
+    produit le même résultat que le chemin synchrone (avec le faux OpenRouter existant).
+  - Scan sans `async` : comportement inchangé (tests existants au vert).
+  - Pré-analyse : le bouton envoie un message ; le handler respecte le seuil de 95 % et la journalisation.
+  - Limiteur : le 21ᵉ scan de l'heure → 429.
+  - PHPStan 0 erreur, linters OK.
+
+  ## Vérification avant la PR
+  1. `docker compose up -d --build` : `redis`, `php` et `worker` sont démarrés. Un vrai scan asynchrone
+     suivi jusqu'à `done`, et une pré-analyse lancée depuis le back-office aboutit, même si elle dure plus
+     de 30 s.
+  2. Mesurer le temps de réponse de `POST /api/scans` en synchrone et en asynchrone, et l'écrire dans la PR.
+  3. Redis arrêté, sans `REDIS_URL` : l'API marche comme avant.
+  4. README : services Docker, worker, variables. Journal IA mis à jour.
+  ```
+
+  </details>
+
+- **Ce qui a été produit** :
+  - services `redis` et `worker` dans `compose.yaml`, extension `redis` dans l'image, paquets Messenger (avec `symfony/doctrine-messenger`, nécessaire au transport `failed` en base) et RateLimiter ;
+  - un seul fichier de configuration, `config/packages/redis.php`, qui choisit Redis ou non selon la présence de `REDIS_URL` ;
+  - le scan asynchrone (`?async=1`, 202, puis `GET /api/scans/{id}`), traité par le même `ScanAnalyzer` que le scan synchrone ;
+  - la pré-analyse par le worker (bouton du back-office et pipeline planifiée), avec « analyse en cours » et rechargement de la page toutes les 5 s ;
+  - la limite de 20 scans par heure et par compte (429, `Retry-After`, message en fr, en et ja) ;
+  - le cache de 60 s sur les indicateurs du tableau de bord et du journal des scans.
+- **Écarts au cahier des charges, expliqués dans la PR** :
+  - l'API est en Symfony 7.4, pas 8 ;
+  - le `.env` écrit `${REDIS_URL}/messages`, car `%env()%` n'existe pas dans un fichier `.env` ;
+  - sans Redis, le limiteur est en APCu (mémoire du serveur) : un cache `array` repartirait de zéro à chaque requête et ne limiterait rien ;
+  - en test, le limiteur est sur disque, parce que le client de test redémarre le noyau entre deux requêtes ;
+  - la photo d'un scan asynchrone attend sur un volume partagé, pas dans le message Redis ;
+  - la marque « analyse en cours » vit dans un pool à part, `cache.ai_queue` (Redis, partagé avec le worker ; disque sans Redis). Elle expire seule après 10 min.
+- **Vérifié** (pile Docker reconstruite) :
+  - PHPStan sans erreur, lint Twig, YAML et conteneur, schéma en phase avec les migrations ;
+  - un vrai scan asynchrone suivi jusqu'au bout par le worker ;
+  - une vraie pré-analyse envoyée par la pipeline et appliquée par le worker (17 s) ;
+  - l'API avec Redis arrêté et `REDIS_URL` vide.
+- **Erreurs repérées et corrigées** :
+  - la base refusait le nouveau statut `PENDING` (contrainte `chk_scan_status`, oubliée) : migration ajoutée ;
+  - le worker héritait du contrôle de santé HTTP de l'image : désactivé ;
+  - un scan au code-barres aurait pu partir en asynchrone vers le worker : refusé avant, avec le même 422 qu'avant ;
+  - PHPUnit : la comparaison des traces synchrone et asynchrone échouait sur les durées (1 ms contre 0 ms), qui sont maintenant ignorées ;
+  - PHPUnit : la marque « analyse en cours » disparaissait entre deux requêtes de test (cache `array` vidé) ; elle a maintenant son pool.
+- **Constat, hors périmètre** : pendant la vérification, les deux Gemma gratuits étaient à court de quota (429), Nemotron indisponible (503), et `dots-studio/dots-3-note-preview:free` a été retiré d'OpenRouter (404). La chaîne de modèles du scan est à revoir dans une autre PR.

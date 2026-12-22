@@ -1,7 +1,11 @@
 # Environnement de développement de l'API Penderie.
 #
-#   docker compose up -d --build     → démarre PHP + PostgreSQL
+#   docker compose up -d --build     → démarre PHP, PostgreSQL, Redis et le worker
 #   http://localhost:8080/api        → documentation interactive d'API Platform
+#
+# Redis et le worker sont optionnels : sans REDIS_URL (vide dans .env.local),
+# l'API fait tout dans la requête, comme avant (config/packages/redis.php).
+#   docker compose up -d php database   → sans Redis ni worker
 #
 # Les blocs « ###> paquet ### » sont gérés par Symfony Flex : un paquet installé
 # plus tard (mailer, messenger…) peut y ajouter son service automatiquement.
@@ -12,6 +16,10 @@ services:
     depends_on:
       database:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+        # Redis optionnel : l'API démarre aussi sans lui (docker compose up php database).
+        required: false
     environment:
       # Dans le réseau Docker, la base s'appelle « database », pas 127.0.0.1.
       DATABASE_URL: postgresql://${POSTGRES_USER:-penderie}:${POSTGRES_PASSWORD:-penderie}@database:5432/${POSTGRES_DB:-penderie}?serverVersion=${POSTGRES_VERSION:-17}&charset=utf8
@@ -37,6 +45,54 @@ services:
       # l'adresse que l'app Expo appellera, http://<IP-du-poste>:8080/api depuis
       # un téléphone sur le même Wi-Fi. Modifiable : API_HTTP_PORT=8090 docker compose up
       - "${API_HTTP_PORT:-8080}:80"
+    # « Prêt » = le serveur web répond, donc composer install et les clés JWT sont faits
+    # (docker-entrypoint.sh) : le worker attend ce signal pour ne pas lancer Composer en même temps.
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@fsockopen('127.0.0.1', 80) ? 0 : 1);"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 30s
+
+  # Le worker Messenger : les appels IA longs (scan asynchrone, pré-analyse
+  # des signalements et litiges) sortent des requêtes web et de leur limite
+  # de 30 s. Même image et même code que « php » ; il partage vendor/ et var/
+  # (dont var/scan-queue, où attendent les photos des scans asynchrones).
+  # --time-limit / --memory-limit : il s'arrête de lui-même toutes les heures
+  # ou au-delà de 256 Mo, et Docker le relance (restart) avec du code frais.
+  worker:
+    build: .
+    entrypoint: ["docker-php-entrypoint"]
+    command: ["php", "bin/console", "messenger:consume", "async", "--time-limit=3600", "--memory-limit=256M"]
+    restart: unless-stopped
+    # Pas de serveur web ici : le contrôle de santé HTTP de l'image ne s'applique pas.
+    healthcheck:
+      disable: true
+    depends_on:
+      php:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-penderie}:${POSTGRES_PASSWORD:-penderie}@database:5432/${POSTGRES_DB:-penderie}?serverVersion=${POSTGRES_VERSION:-17}&charset=utf8
+    volumes:
+      - ./:/app
+      - api_vendor:/app/vendor
+      - api_var:/app/var
+      - ./docker/php.ini:/usr/local/etc/php/conf.d/zz-penderie.ini:ro
+
+  # File des messages, cache applicatif et compteurs du limiteur de scans.
+  # appendonly : la file survit à un redémarrage du conteneur.
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - redis_data:/data
 
 ###> doctrine/doctrine-bundle ###
   database:
@@ -60,6 +116,7 @@ volumes:
   api_var:
   caddy_data:
   caddy_config:
+  redis_data:
 ###> doctrine/doctrine-bundle ###
   database_data:
 ###< doctrine/doctrine-bundle ###

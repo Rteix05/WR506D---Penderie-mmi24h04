@@ -24,6 +24,9 @@ use Symfony\Component\Uid\Uuid;
  * modèles), en colonne pour que le journal des scans du back-office en
  * calcule la moyenne et le 95e centile en SQL. Le détail par modèle
  * (modèle, erreur, code HTTP, durée) est dans rawData.attempts.
+ *
+ * Un scan asynchrone naît PENDING, sans trace d'analyse ; le worker la
+ * complète (complete()) avec exactement ce qu'un scan synchrone enregistre.
  */
 #[ORM\Entity(repositoryClass: ScanRepository::class)]
 #[ORM\HasLifecycleCallbacks]
@@ -159,11 +162,38 @@ class Scan
         return $this->resultingGarment;
     }
 
+    /**
+     * Le worker a analysé la photo d'un scan asynchrone : même trace qu'un
+     * scan synchrone (statut, fournisseur, réponse, durée).
+     *
+     * @param array<string, mixed> $rawData
+     */
+    public function complete(ScanStatus $status, string $provider, array $rawData, int $durationMs): static
+    {
+        if (ScanStatus::Pending !== $this->status) {
+            throw new \LogicException('Ce scan est déjà analysé.');
+        }
+        if (ScanStatus::Pending === $status) {
+            throw new \LogicException('Une analyse terminée n\'est plus en attente.');
+        }
+        $this->status = $status;
+        $this->provider = $provider;
+        $this->rawData = $rawData;
+        $this->durationMs = $durationMs;
+
+        return $this;
+    }
+
+    public function isPending(): bool
+    {
+        return ScanStatus::Pending === $this->status;
+    }
+
     /** Relie le scan à ce qu'il a permis de créer. */
     public function resultedIn(Item|Garment $possession): static
     {
-        if (ScanStatus::Failed === $this->status) {
-            throw new \LogicException('Un scan échoué n\'a rien créé.');
+        if (ScanStatus::Failed === $this->status || ScanStatus::Pending === $this->status) {
+            throw new \LogicException('Un scan échoué ou pas encore analysé n\'a rien créé.');
         }
         $this->resultingItem = $possession instanceof Item ? $possession : null;
         $this->resultingGarment = $possession instanceof Garment ? $possession : null;

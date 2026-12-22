@@ -3,6 +3,7 @@
 namespace App\Twig;
 
 use App\Service\Admin\DashboardStats;
+use App\Service\Moderation\Ai\AiReviewQueue;
 use Symfony\Contracts\Translation\TranslatorInterface;
 use Twig\Extension\AbstractExtension;
 use Twig\TwigFilter;
@@ -41,6 +42,7 @@ final class AdminExtension extends AbstractExtension
     public function __construct(
         private readonly DashboardStats $stats,
         private readonly TranslatorInterface $translator,
+        private readonly AiReviewQueue $aiQueue,
     ) {
     }
 
@@ -58,6 +60,8 @@ final class AdminExtension extends AbstractExtension
             new TwigFunction('admin_open_disputes', $this->stats->openDisputes(...)),
             new TwigFunction('admin_open_reports', $this->stats->openReports(...)),
             new TwigFunction('admin_labels', $this->labels(...)),
+            // Une pré-analyse IA attend le worker pour ce dossier (« analyse en cours »).
+            new TwigFunction('admin_ai_queued', $this->aiQueue->isQueued(...)),
         ];
     }
 

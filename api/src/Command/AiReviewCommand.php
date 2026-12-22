@@ -8,7 +8,8 @@ use App\Entity\Sale\Dispute;
 use App\Enum\Moderation\AiReviewStatus;
 use App\Enum\Notification\ReportStatus;
 use App\Enum\Sale\DisputeStatus;
-use App\Service\Moderation\Ai\AiModerator;
+use App\Message\ReviewCase;
+use App\Service\Moderation\Ai\AiReviewQueue;
 use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -29,18 +30,17 @@ use Symfony\Component\Console\Style\SymfonyStyle;
  *
  * Les modèles gratuits d'OpenRouter sont limités (≈ 20 requêtes/minute) :
  * --limit borne le nombre de dossiers par passage.
+ *
+ * La commande ne fait plus l'analyse elle-même : elle envoie un message
+ * ReviewCase par dossier au worker Messenger, qui la fait (90 s par dossier,
+ * ReviewCaseHandler). Un dossier déjà dans la file n'est pas renvoyé. Sans
+ * Redis, les messages sont traités tout de suite, dans la commande.
  */
 #[AsCommand(name: 'app:moderation:ai-review', description: 'Pré-analyse par l\'IA les signalements et litiges en attente.')]
 final class AiReviewCommand extends Command
 {
-    /**
-     * Secondes laissées aux modèles par dossier. Hors requête web, pas de
-     * limite de 30 s : les modèles lents (raisonnement) ont le temps de finir.
-     */
-    private const BUDGET = 90.0;
-
     public function __construct(
-        private readonly AiModerator $ai,
+        private readonly AiReviewQueue $queue,
         private readonly EntityManagerInterface $em,
     ) {
         parent::__construct();
@@ -72,22 +72,20 @@ final class AiReviewCommand extends Command
             return Command::SUCCESS;
         }
 
-        $tally = [];
+        $sent = 0;
+        $skipped = 0;
         foreach ($subjects as $subject) {
-            $review = $this->ai->review($subject, budget: self::BUDGET);
-            $status = $review->getStatus()->value;
-            $tally[$status] = ($tally[$status] ?? 0) + 1;
-            $io->writeln(\sprintf(
-                '%s %s → %s%s (%d ms%s)',
-                $subject instanceof Report ? 'Signalement' : 'Litige',
-                substr((string) $subject->getId(), -6),
-                $status,
-                null === $review->getVerdict() ? '' : ' · '.$review->getVerdict().' '.$review->getConfidence().' %',
-                $review->getDurationMs(),
-                null === $review->getModel() ? '' : ', '.$review->getModel(),
-            ));
+            $type = $subject instanceof Report ? ReviewCase::REPORT : ReviewCase::DISPUTE;
+            $id = (string) $subject->getId();
+            if ($this->queue->isQueued($type, $id)) {
+                ++$skipped;
+                continue;
+            }
+            $this->queue->queue($type, $id);
+            ++$sent;
+            $io->writeln(\sprintf('%s %s → file du worker', $subject instanceof Report ? 'Signalement' : 'Litige', substr($id, -6)));
         }
-        $io->success(\sprintf('%d dossier(s) analysé(s) : %s.', \count($subjects), implode(', ', array_map(static fn ($k, $v) => "$k $v", array_keys($tally), $tally))));
+        $io->success(\sprintf('%d dossier(s) envoyé(s) à l\'analyse%s.', $sent, $skipped > 0 ? \sprintf(', %d déjà dans la file', $skipped) : ''));
 
         return Command::SUCCESS;
     }

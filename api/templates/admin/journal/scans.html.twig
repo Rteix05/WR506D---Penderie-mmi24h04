@@ -8,7 +8,7 @@
 
 {% block body %}
     {% set params = {filter: filter, days: days, kind: kind, model: model} %}
-    {% set statusPills = {SUCCESS: ['journal.scans.statusSuccess'|trans({}, 'admin'), 'green'], PARTIAL: ['journal.scans.statusPartial'|trans({}, 'admin'), 'pink'], FAILED: ['journal.scans.statusFailed'|trans({}, 'admin'), 'red']} %}
+    {% set statusPills = {SUCCESS: ['journal.scans.statusSuccess'|trans({}, 'admin'), 'green'], PARTIAL: ['journal.scans.statusPartial'|trans({}, 'admin'), 'pink'], FAILED: ['journal.scans.statusFailed'|trans({}, 'admin'), 'red'], PENDING: ['journal.scans.statusPending'|trans({}, 'admin'), 'grey']} %}
     {% set kinds = {PHOTO: 'journal.scans.kindPhoto'|trans({}, 'admin'), LABEL_OCR: 'journal.scans.kindLabel'|trans({}, 'admin')} %}
     {% set ms = 'journal.ms' %}
 

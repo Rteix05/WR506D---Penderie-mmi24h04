@@ -25,6 +25,10 @@ use Doctrine\ORM\EntityManagerInterface;
  * noms sont dans la consigne) : la réponse se traduit ainsi en IRI que
  * l'app pré-remplit telles quelles. Rien n'est créé ici, sinon la trace
  * Scan — réussie ou non — qui sert à mesurer la fiabilité.
+ *
+ * Le même code sert au scan synchrone (dans la requête) et asynchrone (le
+ * worker, AnalyzeScanHandler) : seuls le budget de temps et la trace à
+ * compléter ($pending) changent.
  */
 final class ScanAnalyzer
 {
@@ -37,8 +41,13 @@ final class ScanAnalyzer
     ) {
     }
 
-    /** @return array{scan: Scan, suggestion: ?array<string, mixed>, error: ?string} */
-    public function analyze(Profile $profile, ScanKind $kind, string $imageBytes, string $mimeType): array
+    /**
+     * @param float|null $budget  secondes laissées aux modèles (null : le budget d'une requête web)
+     * @param Scan|null  $pending le scan asynchrone à compléter, au lieu d'en créer un
+     *
+     * @return array{scan: Scan, suggestion: ?array<string, mixed>, error: ?string}
+     */
+    public function analyze(Profile $profile, ScanKind $kind, string $imageBytes, string $mimeType, ?float $budget = null, ?Scan $pending = null): array
     {
         if (!\in_array($kind, [ScanKind::Photo, ScanKind::LabelOcr], true)) {
             throw new \LogicException('Seuls les scans PHOTO et LABEL_OCR passent par l\'analyse d\'image ; le code-barres et le QR code se décodent dans l\'app.');
@@ -47,9 +56,9 @@ final class ScanAnalyzer
         // Ce que le journal des scans affiche pour comprendre un échec : la taille et le format de l'image.
         $image = ['bytes' => \strlen($imageBytes), 'mime' => $mimeType];
         try {
-            $answer = $this->vision->ask($this->prompt($kind), $imageBytes, $mimeType);
+            $answer = $this->vision->ask($this->prompt($kind), $imageBytes, $mimeType, $budget);
         } catch (VisionUnavailable $e) {
-            return $this->record($profile, $kind, ScanStatus::Failed, ['error' => $e->getMessage(), 'attempts' => $e->attempts, 'image' => $image], null, $e->getMessage(), $e->durationMs);
+            return $this->record($profile, $kind, ScanStatus::Failed, ['error' => $e->getMessage(), 'attempts' => $e->attempts, 'image' => $image], null, $e->getMessage(), $e->durationMs, $pending);
         }
 
         $suggestion = $this->suggestion($answer->data, $kind);
@@ -66,7 +75,29 @@ final class ScanAnalyzer
             $raw['error'] = 'Réponse sans le minimum attendu (nom et catégorie, ou taille et composition).';
         }
 
-        return $this->record($profile, $kind, $status, $raw, $suggestion, null, $answer->durationMs);
+        return $this->record($profile, $kind, $status, $raw, $suggestion, null, $answer->durationMs, $pending);
+    }
+
+    /**
+     * Le résultat d'un scan déjà enregistré (GET /api/scans/{id}) : la
+     * suggestion se recalcule depuis la réponse gardée, avec les mêmes règles.
+     *
+     * @return array{suggestion: ?array<string, mixed>, error: ?string}
+     */
+    public function result(Scan $scan): array
+    {
+        $raw = $scan->getRawData() ?? [];
+        if (ScanStatus::Pending === $scan->getStatus()) {
+            return ['suggestion' => null, 'error' => null];
+        }
+        if (ScanStatus::Failed === $scan->getStatus()) {
+            // Comme en synchrone : l'erreur n'est renvoyée que si aucun modèle n'a répondu.
+            $error = $raw['error'] ?? null;
+
+            return ['suggestion' => null, 'error' => !isset($raw['answer']) && \is_string($error) ? $error : null];
+        }
+
+        return ['suggestion' => $this->suggestion(\is_array($raw['answer'] ?? null) ? $raw['answer'] : [], $scan->getKind()), 'error' => null];
     }
 
     /**
@@ -75,10 +106,14 @@ final class ScanAnalyzer
      *
      * @return array{scan: Scan, suggestion: ?array<string, mixed>, error: ?string}
      */
-    private function record(Profile $profile, ScanKind $kind, ScanStatus $status, array $raw, ?array $suggestion, ?string $error, int $durationMs): array
+    private function record(Profile $profile, ScanKind $kind, ScanStatus $status, array $raw, ?array $suggestion, ?string $error, int $durationMs, ?Scan $pending = null): array
     {
-        $scan = new Scan($profile, $kind, $status, provider: self::PROVIDER, rawData: $raw, durationMs: $durationMs);
-        $this->em->persist($scan);
+        if (null === $pending) {
+            $scan = new Scan($profile, $kind, $status, provider: self::PROVIDER, rawData: $raw, durationMs: $durationMs);
+            $this->em->persist($scan);
+        } else {
+            $scan = $pending->complete($status, self::PROVIDER, $raw, $durationMs);
+        }
         $this->em->flush();
 
         return ['scan' => $scan, 'suggestion' => ScanStatus::Failed === $status ? null : $suggestion, 'error' => $error];

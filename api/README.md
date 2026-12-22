@@ -45,11 +45,32 @@ docker compose down -v     # arrête et EFFACE la base et vendor/
 |---|---|---|
 | `php` | `dunglas/frankenphp:1-php8.4` + extensions | PHP 8.4 et serveur web dans un seul conteneur |
 | `database` | `postgres:17-alpine` | Base de données |
+| `redis` | `redis:7-alpine` | File des tâches IA (Messenger), cache applicatif, compteurs de la limite de scans — optionnel |
+| `worker` | même image que `php` | `messenger:consume async` : les appels IA longs, hors des requêtes web — optionnel |
 
 Le code du dossier `api/` est monté dans le conteneur : une modification est prise en compte immédiatement.
 En revanche, `vendor/` et `var/` vivent dans des volumes Docker. Sous Windows, lire des milliers de petits fichiers à travers le montage rend chaque page trop lente : plus de 30 s, jusqu'à dépasser le délai d'exécution de PHP. Conséquence pratique : après un `git pull` qui modifie `composer.lock`, un simple `docker compose restart php` resynchronise `vendor/`.
 
 Les services ajoutés par les prochaines fonctionnalités (stockage des photos, e-mails) viendront compléter `compose.yaml` avec leur feature.
+
+### Redis et le worker (tâches IA en arrière-plan)
+
+Les appels aux modèles d'IA durent de quelques secondes à plus d'une minute, alors qu'une requête web est coupée à 30 s. Le **worker** Messenger les fait en arrière-plan : le scan asynchrone (`?async=1`) et la pré-analyse des signalements et des litiges. La file est dans **Redis**, qui porte aussi le cache applicatif et la limite de 20 scans par heure et par compte.
+
+- `docker compose up -d --build` démarre les quatre services. Le worker attend que `php` ait fini `composer install`. Il s'arrête de lui-même toutes les heures (`--time-limit=3600`) ou au-delà de 256 Mo, et Docker le relance avec le code à jour. Après une modification du code d'un handler : `docker compose restart worker`.
+- Suivi : `docker compose logs -f worker`. Messages en échec (après 2 nouvelles tentatives) : gardés en base, `messenger_messages` ; `bin/console messenger:failed:show`, puis `messenger:failed:retry`.
+- **Sans Redis** : `REDIS_URL=` (vide) dans `.env.local`, puis `bin/console cache:clear`, et `docker compose up -d php database`. L'API fait alors tout dans la requête, comme avant (config/packages/redis.php) :
+
+| | avec `REDIS_URL` | sans `REDIS_URL` | tests |
+|---|---|---|---|
+| Messenger (`async`) | Redis, traité par le worker | `sync://`, traité dans la requête | `in-memory://` |
+| `cache.app` | Redis | système de fichiers | `array` |
+| limiteur `scan` | Redis | APCu (mémoire du serveur) | système de fichiers |
+
+| Variable | Valeur par défaut (`.env`) | Rôle |
+|---|---|---|
+| `REDIS_URL` | `redis://redis:6379` | Active Redis ; vide = sans Redis. Lu à la compilation du conteneur : `cache:clear` après un changement. |
+| `MESSENGER_TRANSPORT_DSN` | `${REDIS_URL}/messages` | Le flux Redis de la file `async`. |
 
 ### Lenteur sous Windows : couper le mode debug
 
@@ -226,6 +247,14 @@ Les modèles sont essayés dans l'ordre de `OPENROUTER_SCAN_MODELS` (`.env`) : q
 
 Pour tester depuis le téléphone : écran **Tester le scan** de l'app (`app/src/app/scan.tsx`).
 
+**Scan asynchrone** (pour une prochaine version de l'app ; l'app actuelle reste en synchrone) :
+
+- `POST /api/scans/analyze?async=1`, même corps : réponse **202** immédiate, `{scanId, state: "pending"}` et un en-tête `Location`. La photo attend dans `var/scan-queue` (volume partagé avec le worker), jamais dans Redis, et elle est effacée dès l'analyse faite.
+- `GET /api/scans/{id}` : `state` = `pending` | `done` | `failed`, avec `status`, `model`, `suggestion` et `error` comme la réponse synchrone. Seulement les scans du profil actif.
+- Le worker utilise le même `ScanAnalyzer` que la voie synchrone : même trace `scan` (modèle, échecs, temps), mais 90 s de budget au lieu de 24. Un scan en attente a le statut `PENDING`, exclu des statistiques de fiabilité.
+
+**Limite de débit** : 20 scans par heure et par compte (fenêtre glissante, limiteur `scan`), en synchrone comme en asynchrone. Une photo refusée (format, taille, code-barres) ne compte pas. Au-delà : **429**, en-tête `Retry-After` (secondes) et `detail` dans la langue du compte (`translations/api+intl-icu.*.yaml`).
+
 ## Look du jour
 
 Une photo de soi (`DailyLook`, une par profil et par jour), et sur cette photo un point par vêtement porté (`LookTag`). Chaque point désigne un vêtement du dressing, choisi par l'utilisateur ; il n'y a pas d'IA. Les modèles gratuits étaient trop lents et trop souvent saturés pour un geste aussi fréquent.
@@ -377,7 +406,7 @@ Une interface web pour les administrateurs, à part de l'app mobile : **Twig + S
   - **Au-dessus du seuil** (`AI_MODERATION_THRESHOLD`, 95 par défaut), l'IA applique elle-même sa décision sur un signalement, par `ReportDesk`, au nom du compte technique « Modération IA » (`Account::AI_MODERATOR_ID`, créé par la migration, administrateur mais sans mot de passe utilisable et refusé à la connexion). **En dessous**, ou si la décision est réservée, elle résume la situation et sa proposition est présélectionnée dans le formulaire de décision ; `heldBecause` dit pourquoi elle n'a pas tranché.
   - **Garde-fous** : la confiance annoncée par un modèle n'est pas une probabilité calibrée, donc l'IA n'applique seule que ce qu'un administrateur peut défaire (classer, avertir, masquer un commentaire, suspendre). Elle ne fait que proposer pour retirer une publication ou une annonce, pour tout litige (de l'argent est en jeu), pour un signalement déjà pris en charge par un humain, et pour un dossier qui contient des phrases qui s'adressent à elle (tentative de manipulation : « ignore tes consignes… »). Les textes des utilisateurs sont passés comme des données, entre balises, avec la consigne de n'obéir à aucune instruction qu'ils contiennent.
   - **Tout est journalisé** : l'analyse (`AiReview`, même en échec : dossier envoyé, version de la consigne, modèle, appels échoués, durée, réponse brute, verdict) et l'action (`ModerationAction` au nom de « Modération IA », comme pour un humain). Un administrateur peut **valider** une décision appliquée, ou l'**annuler** avec sa raison : l'action est défaite (commentaire rétabli, avertissement retiré avec une notification à l'auteur, suspension levée, chacune par une action RESTORE), le signalement est rouvert à son nom, et il décide lui-même. Quand il tranche un dossier analysé, l'analyse est notée validée ou contredite.
-  - **Quand** : depuis la page d'un signalement ou d'un litige (« Analyser avec l'IA », jusqu'à 25 s), ou par la pipeline planifiée, à lancer toutes les quelques minutes (cron, planificateur) : `php bin/console app:moderation:ai-review` (`--limit=10` dossiers par passage, à cause du quota des modèles gratuits ; `--retry-failed` pour repasser les échecs). Hors requête web, chaque dossier dispose de 90 s, ce qui laisse finir les modèles lents.
+  - **Quand** : depuis la page d'un signalement ou d'un litige (« Analyser avec l'IA »), ou par la pipeline planifiée, à lancer toutes les quelques minutes (cron, planificateur) : `php bin/console app:moderation:ai-review` (`--limit=10` dossiers par passage, à cause du quota des modèles gratuits ; `--retry-failed` pour repasser les échecs). Dans les deux cas, le dossier part dans la file du worker (message `ReviewCase`, `AiReviewQueue`) et y dispose de 90 s, ce qui laisse finir les modèles lents. La page du dossier affiche « analyse en cours » et se recharge toutes les 5 s jusqu'au résultat ; la pipeline ne renvoie pas un dossier déjà dans la file. Sans Redis, l'analyse se fait dans la requête (24 s), comme avant.
   - **Données personnelles** : les modèles gratuits d'OpenRouter peuvent apprendre de ce qu'on leur envoie. Le dossier est réduit au nécessaire, mais il contient les textes signalés : en production, il faudrait un modèle payant sans conservation des données, et le mentionner dans la politique de confidentialité.
 - **Catégories et marques** (`/admin/categories`, deux onglets). Tout administrateur consulte ; seul le **super administrateur** (`ROLE_SUPER_ADMIN`, qui hérite de `ROLE_ADMIN`) modifie, par `ReferenceAdmin`. Donner ce rôle : `php bin/console app:admin:grant <email> --super`, ou `--super --revoke` pour revenir à un administrateur simple.
   - **Catégories** : celles de l'application, avec leurs sous-catégories et le nombre de biens rangés dessous, puis les styles et les états d'un objet. Le super administrateur peut ajouter une catégorie principale ou une sous-catégorie (pour un vêtement : chaleur et échelle de tailles), la renommer (le slug ne change pas) ou la supprimer si elle est vide. `app:reference-data:load` ne supprime jamais une catégorie ajoutée ici.
