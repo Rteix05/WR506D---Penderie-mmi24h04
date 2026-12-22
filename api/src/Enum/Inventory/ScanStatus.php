@@ -13,4 +13,10 @@ enum ScanStatus: string
     case Partial = 'PARTIAL';
 
     case Failed = 'FAILED';
+
+    /**
+     * Scan asynchrone (POST /api/scans/analyze?async=1) pas encore analysé
+     * par le worker. Exclu des statistiques de fiabilité.
+     */
+    case Pending = 'PENDING';
 }

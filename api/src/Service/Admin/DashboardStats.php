@@ -160,6 +160,8 @@ final class DashboardStats
         $qb = $this->em->createQueryBuilder()
             ->select('s.status AS status, COUNT(s.id) AS n')->from(Scan::class, 's')
             ->where('s.createdAt >= :from')->setParameter('from', $from)
+            // Un scan asynchrone pas encore analysé n'a ni réussi ni échoué.
+            ->andWhere('s.status != :pending')->setParameter('pending', ScanStatus::Pending)
             ->groupBy('s.status');
         if (null !== $to) {
             $qb->andWhere('s.createdAt < :to')->setParameter('to', $to);

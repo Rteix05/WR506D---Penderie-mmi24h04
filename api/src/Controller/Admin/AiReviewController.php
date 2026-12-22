@@ -7,7 +7,9 @@ use App\Entity\Moderation\AiReview;
 use App\Entity\Notification\Report;
 use App\Entity\Sale\Dispute;
 use App\Enum\Moderation\AiReviewStatus;
+use App\Message\ReviewCase;
 use App\Service\Moderation\Ai\AiModerator;
+use App\Service\Moderation\Ai\AiReviewQueue;
 use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\Request;
@@ -20,6 +22,11 @@ use Symfony\Component\Routing\Requirement\Requirement;
  * en échec), et ce que les administrateurs en ont fait. Depuis le détail
  * d'un signalement ou d'un litige : lancer l'analyse, valider une décision
  * de l'IA, ou l'annuler. Les gestes sont des POST avec jeton CSRF.
+ *
+ * « Analyser avec l'IA » ne fait plus attendre la page : le dossier part
+ * dans la file du worker (AiReviewQueue), la page affiche « analyse en
+ * cours » et se recharge jusqu'au résultat. Sans Redis, l'analyse se fait
+ * dans la requête, comme avant.
  */
 #[Route('/admin/journal/ia')]
 final class AiReviewController extends AbstractController
@@ -37,6 +44,7 @@ final class AiReviewController extends AbstractController
     public function __construct(
         private readonly EntityManagerInterface $em,
         private readonly AiModerator $ai,
+        private readonly AiReviewQueue $queue,
     ) {
     }
 
@@ -88,7 +96,7 @@ final class AiReviewController extends AbstractController
             if (!$report->getStatus()->isPending()) {
                 $this->addFlash('error', 'Ce signalement est déjà traité.');
             } else {
-                $this->flashResult($this->ai->review($report, $this->admin()));
+                $this->launch(ReviewCase::REPORT, $id);
             }
         }
 
@@ -100,7 +108,7 @@ final class AiReviewController extends AbstractController
     {
         $dispute = $this->em->find(Dispute::class, $id) ?? throw $this->createNotFoundException('Litige introuvable.');
         if ($this->checked($request, 'ai-dispute-'.$id)) {
-            $this->flashResult($this->ai->review($dispute, $this->admin()));
+            $this->launch(ReviewCase::DISPUTE, (string) $dispute->getId());
         }
 
         return $this->redirectToRoute('admin_dispute', ['id' => $id]);
@@ -173,6 +181,25 @@ final class AiReviewController extends AbstractController
             'agreement' => 0 === $judged ? null : (int) round(100 * ($by['CONFIRMED'] ?? 0) / $judged),
             'avgMs' => 0 === $total ? null : (int) round($ms / $total),
         ];
+    }
+
+    /** Envoie le dossier au worker ; sans Redis, l'analyse est déjà faite au retour : on en donne le résultat. */
+    private function launch(string $type, string $id): void
+    {
+        if ($this->queue->isQueued($type, $id)) {
+            $this->addFlash('success', 'Une analyse est déjà en cours : le résultat s\'affiche ici dès qu\'il arrive.');
+
+            return;
+        }
+        if ($this->queue->queue($type, $id, $this->admin())) {
+            $this->addFlash('success', 'Analyse lancée : le résultat s\'affiche ici dès qu\'il arrive.');
+
+            return;
+        }
+        $latest = $this->em->getRepository(AiReview::class)->findOneBy([ReviewCase::REPORT === $type ? 'report' : 'dispute' => $id], ['createdAt' => 'DESC']);
+        if (null !== $latest) {
+            $this->flashResult($latest);
+        }
     }
 
     private function flashResult(AiReview $review): void

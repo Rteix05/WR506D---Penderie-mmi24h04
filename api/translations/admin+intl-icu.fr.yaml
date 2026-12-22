@@ -526,6 +526,7 @@ journal:
     statusSuccess: "Réussi"
     statusPartial: "Partiel"
     statusFailed: "Échec"
+    statusPending: "En attente"
     kindPhoto: "Photo"
     kindLabel: "Étiquette"
     kpiTotal: "Scans analysés"
@@ -631,7 +632,8 @@ ai:
     suspend: "compte de l’auteur suspendu 30 jours."
   panel:
     heading: "Pré-analyse IA"
-    none: "Pas encore analysé. La pipeline passe régulièrement ; tu peux aussi lancer l’analyse maintenant (jusqu’à 25 secondes)."
+    none: "Pas encore analysé. La pipeline passe régulièrement ; tu peux aussi lancer l’analyse maintenant : elle tourne en arrière-plan."
+    queued: "Analyse en cours : la page se met à jour toute seule dès que le résultat arrive (jusqu’à 90 secondes)."
     failed: "L’analyse a échoué :"
     confidenceAria: "Confiance de l’IA : {value} %"
     confidence: "{value} % · seuil {threshold} %"

@@ -1,0 +1,3 @@
+# アプリに表示するAPIのメッセージ（アカウントの言語 Account::locale）。
+scan:
+  rateLimited: "1時間に{limit}回スキャンしました。{minutes}分後にもう一度お試しいただくか、手で入力してください。"

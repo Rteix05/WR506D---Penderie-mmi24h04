@@ -11,6 +11,8 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Routing\Attribute\Route;
 use Symfony\Component\Routing\Requirement\Requirement;
+use Symfony\Contracts\Cache\CacheInterface;
+use Symfony\Contracts\Cache\ItemInterface;
 
 /**
  * Journal des scans : les scans en échec (ou partiels, ou tous), avec le
@@ -25,6 +27,7 @@ final class ScanLogController extends AbstractController
     public function __construct(
         private readonly ScanLog $log,
         private readonly EntityManagerInterface $em,
+        private readonly CacheInterface $cache,
     ) {
     }
 
@@ -48,7 +51,12 @@ final class ScanLogController extends AbstractController
             'perPage' => self::PER_PAGE,
             'total' => $total,
             'rows' => $rows,
-            'stats' => $this->log->stats($kind, $days),
+            // Moyenne, 95e centile et erreurs par modèle (JSONB) : coûteux, gardés 60 s.
+            'stats' => $this->cache->get(\sprintf('admin.scan_log.stats.%s.%d', $kind->value ?? 'all', $days), function (ItemInterface $item) use ($kind, $days): array {
+                $item->expiresAfter(60);
+
+                return $this->log->stats($kind, $days);
+            }),
             'models' => $this->log->models($days),
             'periods' => ScanLog::PERIODS,
         ]);

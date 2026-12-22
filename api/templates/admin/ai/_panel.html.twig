@@ -6,6 +6,9 @@
  #   kind       'report' | 'dispute'
  #   subjectId  l'identifiant du signalement ou du litige
  #   pending    le dossier attend encore une décision
+ #
+ # Une analyse dans la file du worker : « analyse en cours », et la page se
+ # recharge toutes les 5 s jusqu'au résultat (sans WebSocket).
  #}
 {% import 'admin/_ui.html.twig' as ui %}
 {% set statusPills = {
@@ -23,6 +26,7 @@
 {% set sanctions = {HIDE: 'ai.sanction.hide'|trans({}, 'admin'), SUSPEND: 'ai.sanction.suspend'|trans({}, 'admin')} %}
 {% set analyzeRoute = kind == 'report' ? 'admin_ai_review_report' : 'admin_ai_review_dispute' %}
 {% set analyzeToken = csrf_token('ai-' ~ kind ~ '-' ~ subjectId) %}
+{% set queued = admin_ai_queued(kind, subjectId ~ '') %}
 
 <section class="{{ ui.card_class() }} flex flex-col gap-4" aria-labelledby="pre-analyse-ia">
     <div class="flex items-center justify-between gap-3">
@@ -30,8 +34,16 @@
         {% if review %}{% set st = statusPills[review.status.value] %}{{ ui.pill(st[0], st[1]) }}{% endif %}
     </div>
 
+    {% if queued %}
+        <meta http-equiv="refresh" content="5">
+        <p class="flex items-center gap-2 rounded-sm bg-primary/8 px-4 py-3 text-legend" role="status">
+            <span class="size-2 shrink-0 animate-pulse rounded-full bg-primary" aria-hidden="true"></span>
+            {{ 'ai.panel.queued'|trans({}, 'admin') }}
+        </p>
+    {% endif %}
+
     {% if review is null %}
-        <p class="text-legend text-muted">{{ 'ai.panel.none'|trans({}, 'admin') }}</p>
+        {% if not queued %}<p class="text-legend text-muted">{{ 'ai.panel.none'|trans({}, 'admin') }}</p>{% endif %}
     {% elseif review.status.value == 'FAILED' %}
         <p class="rounded-sm bg-error/10 px-4 py-3 text-legend text-error">{{ 'ai.panel.failed'|trans({}, 'admin') }}<br>{{ review.error }}</p>
     {% else %}
@@ -98,7 +110,7 @@
         {% endif %}
     {% endif %}
 
-    {% if pending and (review is null or review.status.value != 'APPLIED') %}
+    {% if pending and not queued and (review is null or review.status.value != 'APPLIED') %}
         <form method="post" action="{{ path(analyzeRoute, {id: subjectId}) }}">
             <input type="hidden" name="_token" value="{{ analyzeToken }}">
             <button type="submit" class="{{ ui.button_class('secondary') }}">{{ review is null ? 'ai.panel.analyze'|trans({}, 'admin') : 'ai.panel.reanalyze'|trans({}, 'admin') }}</button>

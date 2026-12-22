@@ -525,6 +525,7 @@ journal:
     statusSuccess: "成功"
     statusPartial: "一部"
     statusFailed: "失敗"
+    statusPending: "待機中"
     kindPhoto: "写真"
     kindLabel: "タグ"
     kpiTotal: "解析したスキャン"
@@ -630,7 +631,8 @@ ai:
     suspend: "投稿者のアカウントを30日間停止。"
   panel:
     heading: "AIによる事前分析"
-    none: "まだ分析されていません。パイプラインは定期的に実行されます。今すぐ分析することもできます（最大25秒）。"
+    none: "まだ分析されていません。パイプラインは定期的に実行されます。今すぐ分析することもできます（バックグラウンドで実行されます）。"
+    queued: "分析中です。結果が届くとこのページは自動で更新されます（最大90秒）。"
     failed: "分析に失敗しました："
     confidenceAria: "AIの確信度：{value}%"
     confidence: "{value}% · しきい値 {threshold}%"

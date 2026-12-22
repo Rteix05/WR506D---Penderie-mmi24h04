@@ -73,7 +73,7 @@ final class ScanLog
     public function stats(?ScanKind $kind, int $days): array
     {
         $since = $this->since($days)->format('Y-m-d H:i:s');
-        $where = 'created_at >= :since AND provider IS NOT NULL'.(null === $kind ? '' : ' AND kind = :kind');
+        $where = "created_at >= :since AND provider IS NOT NULL AND status != 'PENDING'".(null === $kind ? '' : ' AND kind = :kind');
         $params = ['since' => $since] + (null === $kind ? [] : ['kind' => $kind->value]);
         $conn = $this->em->getConnection();
 
